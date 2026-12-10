@@ -86,6 +86,41 @@ One engagement captures the review half: every human binding in the cluster was 
 
 Kubernetes security posture is decided at the moment a pod is created and at the moment a chart is installed -- not in the dashboard where the bindings are displayed. Review what workloads inherit, not just what users are granted.
 
+## The dialectic: least-privilege Kubernetes, honestly stated
+
+The strongest version of this defense, stated as the best platform teams actually build it: every workload gets `automountServiceAccountToken: false` unless tokens are provably needed, tokens are projected TokenRequests with bounded TTL and audience, RBAC is GitOps-managed with admission enforcement on drift, Pod Security Admission enforces `restricted` per namespace, `nodes/proxy` and exec grants are denied by policy, and ValidatingAdmissionPolicies block any RoleBinding referencing escalation verbs outside a reviewed allowlist. I have tested one cluster built to that spec, and the honest result is that the pod-compromise graph bottoms out at depth zero almost everywhere -- my favorite chains were structurally unwritable. The bypass evolution that works against it attacks the supply side rather than the RBAC side: the Helm chart is still installed by a vendor, and a chart update ships new RBAC objects through the same pipeline as the code, so the permission surface mutates without ever appearing in a binding review. Second evolution: the escape verbs that RBAC cannot express -- a workload with `pods/exec` into its own namespace looks self-contained until its neighbors include a privileged daemonset, and exec is lateral movement the binding table never shows. Where the defense genuinely holds: token-based escalation from compromised pods, which tight TTLs and audience binding make a self-expiring non-event. Where it honestly loses: chart-supplied grants and adjacent-pod reach, because both live in the space between what a binding says and what a namespace contains. The honest sentence: RBAC is a graph over identities, but the attack is a graph over workloads, and only admission control polices the second graph.
+
+## End-to-end trace: one compromised pod to cluster secrets in five hops
+
+Follow one artifact: a monitoring agent pod, namespace `monitoring`, RCE'd at 11:17. Hop 1: the agent's token is mounted at `/var/run/secrets/kubernetes.io/serviceaccount/token` because the chart never set `automountServiceAccountToken: false`; `kubectl auth can-i --list` from inside the pod returns `create pods` cluster-wide -- a chart convenience nobody reviewed. Hop 2: `create pods` in namespace `default` where the CI runner's SA lives. Transition: primitive to placement. Hop 3: my canary pod mounts the default token but requests a TokenRequest for `sa-runner` -- one audit event, `objectRef.subresource=token`, bounded `exp` of one hour. Transition: weak identity to strong identity. Hop 4: the runner's SA holds `get secrets` at cluster scope (chart-grade grant); one paginated list call returns 80 KB of credentials, including the backup controller's object-storage key. Hop 5: the token expires on its own; the audit trail shows two creation events and one list, all from principals whose verbs had no history. Five hops, four minutes, zero privilege escalation in the RBAC sense -- every step was an allowed operation by an authorized identity, which is precisely why binding-level review missed it. Each defense maps to one hop: token mounting off kills hop 1, admission on pod creation kills hop 2, audience-bound tokens kill hop 3, namespace-scoped secret grants kill hop 4.
+
+## Actor tiers on the inheritance graph
+
+Script kiddie: finds a kubelet or dashboard exposed, runs the public boring-accounts check for `cluster-admin`, and stops -- their entire playbook is one binding lookup, so a cluster with clean human bindings defeats them by accident. Defenders see anonymous API probes and nothing else. Organized intrusion set: starts from a workload's token because they know chart grants are the real surface; they enumerate SelfSubjectAccessReviews silently, mint one bounded token, list secrets in a single call, and their whole presence in the audit log is three rows that look like a controller hiccup. Advanced/resourced actor: never touches the API server from the compromised pod -- they exfiltrate the mounted token file itself (1 KB of outbound traffic, invisible) and operate from infrastructure outside the cluster's telemetry entirely, where the audit log cannot follow. What each tier predicts: probes, then three-row controller-shaped audit events, then a cloud-key abuse incident whose Kubernetes origin is reconstructed weeks later. The tier-three prediction is why token-bound audience and short TTL matter more than detection: the artifact has to be worthless where the audit log ends.
+
+## Detection engineering: token mint from the wrong workload
+
+```yaml
+title: TokenRequest for Service Account by Unrelated Workload
+id: 7b2e9c41-5d8a-4f13-9e6b-8a1c3d7f5b02
+status: stable
+logsource:
+    category: k8s_audit
+detection:
+    selection:
+        verb: 'create'
+        objectRef.subresource: 'token'
+    filter_controller:
+        user.username|startswith: 'system:'
+    condition: selection and not filter_controller
+```
+
+Rendered against audit events at RequestEntity level. False-positive budget: legitimate controllers mint tokens -- cert-manager, vault agents, CI -- and they run as `system:` service accounts or named controllers; I budget one allowlist entry per real automation identity and zero tolerance for human-user mints, because a human minting a token is either debugging or escalating. The budget stays small because the verb is rare in healthy clusters; a rising mint count is itself the drift signal the GitOps posture is supposed to catch.
+
+## What I would hunt next
+
+Three surfaces the inheritance model implies and that cluster reviews rarely reach. First, chart update diffs: the RBAC objects a chart ships in version 2.4 versus 2.5 are a privilege-change event nobody reviews -- I would wire chart upgrades into the same admission review as manifest drift. Second, projected-token audiences: most workloads mint audience-wide tokens because audience configuration is undocumented effort, and an audience-bound token inventory would show exactly which compromises are self-expiring and which are portable. Third, the exec adjacency graph: for each namespace, compute which pods can exec into which -- the resulting graph is the real lateral-movement surface of the cluster, and I have never seen it drawn anywhere outside my own notes.
+
 ---
 
 **Hasan Adibara** -- Pentest Team Lead (MTN Irancell), Red Team Operations, Web & Network Penetration Testing. PTES / OWASP / MITRE ATT&CK.
