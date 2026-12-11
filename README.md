@@ -2,12 +2,11 @@
 
 "RBAC review" in most pentest reports means grepping ClusterRoleBindings for `cluster-admin`, which finds the least interesting half of the problem. The interesting half is the per-workload question: which pods carry tokens with power, and what does one compromised pod inherit. My thesis: in containerized estates the unit of compromise is not the user, it is the pod, and an RBAC review that evaluates identities without workloads is reviewing half the graph. One RCE in a boring microservice converts into whatever its service account binding allows, and the binding was almost always set by a Helm chart author optimizing for a smooth demo, not by your security team.
 
-I organize the review around what I call inheritance depth: for each workload, the number of transitions between "the pod that got popped" and "the capability that ends the engagement." A pod running as default SA with no bindings has depth zero and is a footnote. A pod whose token can create pods gets depth one. A pod that can mint a token for the CI runner's SA, which can create pods anywhere, is depth two -- and depth two is where most clusters I test actually sit. The number matters because defenders count bindings while attackers count transitions, and a cluster can look clean per-binding and still be two moves from node access.
+I organize the review around what I call inheritance depth: for each workload, the number of transitions between "the pod that got popped" and "the capability that ends the engagement." A pod running as default SA with no bindings has depth zero and is a footnote. A pod whose token can create pods gets depth one. The number matters because defenders count bindings while attackers count transitions, and a cluster can look clean per-binding and still be two moves from node access.
 
 ## Where the defaults hurt you
 
-Out of the box, every pod gets its service account token mounted automatically, the default service account in each namespace has no special rights, and nobody audits which workloads deviate. So the first pass is a mapping: for every workload spec, check `automountServiceAccountToken` and record which mounted service account maps to which RoleBindings. The repeat offenders are vendor Helm charts and operator deployments -- monitoring agents, CI runners, backup controllers shipped with a `ClusterRole` granting `get/list/watch` on `secrets` cluster-wide because the chart needed one convenient path in its own namespace. I have lost count of how many clusters I have walked into through exactly this door: compromise the monitoring agent's endpoint, read `/var/run/secrets/kubernetes.io/serviceaccount/token`, read every secret in the cluster. Third-party manifests are identity grants, and organizations review the software but not the permissions it arrives with. Treat a chart's RBAC block as part of the attack surface, reviewed like code. In practice that means every chart's RBAC objects go into the review queue before the chart is allowed into a namespace that matters.
-
+Out of the box, every pod gets its service account token mounted automatically, the default service account in each namespace has no special rights, and nobody audits which workloads deviate. So the first pass is a mapping: for every workload spec, check `automountServiceAccountToken` and record which mounted service account maps to which RoleBindings. I have lost count of how many clusters I have walked into through exactly this door: compromise the monitoring agent's endpoint, read `/var/run/secrets/kubernetes.io/serviceaccount/token`, read every secret in the cluster. Third-party manifests are identity grants, and organizations review the software but not the permissions it arrives with. Treat a chart's RBAC block as part of the attack surface, reviewed like code. 
 ## Ground truth is `kubectl auth can-i`, not the manifests
 
 From any pod context you hold, `kubectl auth can-i --list` is what the API server actually believes, which frequently differs from what the YAML in git says -- admission controllers, aggregated ClusterRoles, and drift see to that. Run it for namespace scope and cluster scope, then enumerate outward:
@@ -53,11 +52,10 @@ RBAC answers "who may ask"; admission answers "what they may create", and most c
 
 ## The API server's edges nobody reviews
 
-Anonymous requests to the kubelet read-only port (10255, deprecated but still breathing), the health endpoints that leak pod metadata, and -- the modern classic -- RBAC grants allowing `get` or `create` on `nodes/proxy`, which is kubelet API access through the API server with API-server privileges. The API server trusts its own proxying, so grants that look like read-only monitoring turn out to be arbitrary request forwarding to every kubelet in the cluster, including the `/run` and `/exec` subresources that execute commands. I check these edges precisely because they sit outside the RBAC-for-humans mental model. Also on the list: etcd credentials wherever they appear in manifests, and token projection settings on workloads that do not need tokens at all -- the strongest finding is the token that does not exist.
-
+Anonymous requests to the kubelet read-only port (10255, deprecated but still breathing), the health endpoints that leak pod metadata, and -- the modern classic -- RBAC grants allowing `get` or `create` on `nodes/proxy`, which is kubelet API access through the API server with API-server privileges. The API server trusts its own proxying, so grants that look like read-only monitoring turn out to be arbitrary request forwarding to every kubelet in the cluster, including the `/run` and `/exec` subresources that execute commands. I check these edges precisely because they sit outside the RBAC-for-humans mental model. 
 ## What each test costs in noise
 
-Cost accounting on the API server is paid in audit events, and the denominations are well-defined. Reads (`can-i --list`, binding listings, secret name enumeration without fetching) are near-free -- they blend into controller traffic. `auth can-i` checks are SelfSubjectAccessReviews, unlogged at default audit levels, effectively silent. The expensive tier: actual pod creation, token minting, and `pods/exec` -- each is a RequestEntity-level audit event from a principal with no history of that verb, which is exactly the row in the detection table below. Loudest single action: creating a privileged pod, which is simultaneously an audit anomaly and, on nodes with runtime security agents (Falcola-style eBPF sensors), a container-level alert. The escape hatch from loudness is *smallness*: one canary pod with the RBAC proof, one token, one exec -- each demonstrated once, never repeated.
+Cost accounting on the API server is paid in audit events, and the denominations are well-defined. Reads (`can-i --list`, binding listings, secret name enumeration without fetching) are near-free -- they blend into controller traffic. `auth can-i` checks are SelfSubjectAccessReviews, unlogged at default audit levels, effectively silent. The expensive tier: actual pod creation, token minting, and `pods/exec` -- each is a RequestEntity-level audit event from a principal with no history of that verb, which is exactly the row in the detection table below. The escape hatch from loudness is *smallness*: one canary pod with the RBAC proof, one token, one exec -- each demonstrated once, never repeated.
 
 ## Drift is the enemy of every finding above
 
@@ -96,7 +94,7 @@ Follow one artifact: a monitoring agent pod, namespace `monitoring`, RCE'd at 11
 
 ## Actor tiers on the inheritance graph
 
-Script kiddie: finds a kubelet or dashboard exposed, runs the public boring-accounts check for `cluster-admin`, and stops -- their entire playbook is one binding lookup, so a cluster with clean human bindings defeats them by accident. Defenders see anonymous API probes and nothing else. Organized intrusion set: starts from a workload's token because they know chart grants are the real surface; they enumerate SelfSubjectAccessReviews silently, mint one bounded token, list secrets in a single call, and their whole presence in the audit log is three rows that look like a controller hiccup. Advanced/resourced actor: never touches the API server from the compromised pod -- they exfiltrate the mounted token file itself (1 KB of outbound traffic, invisible) and operate from infrastructure outside the cluster's telemetry entirely, where the audit log cannot follow. What each tier predicts: probes, then three-row controller-shaped audit events, then a cloud-key abuse incident whose Kubernetes origin is reconstructed weeks later. The tier-three prediction is why token-bound audience and short TTL matter more than detection: the artifact has to be worthless where the audit log ends.
+Script kiddie: finds a kubelet or dashboard exposed, runs the public boring-accounts check for `cluster-admin`, and stops -- their entire playbook is one binding lookup, so a cluster with clean human bindings defeats them by accident. Defenders see anonymous API probes and nothing else. Organized intrusion set: starts from a workload's token because they know chart grants are the real surface; they enumerate SelfSubjectAccessReviews silently, mint one bounded token, list secrets in a single call, and their whole presence in the audit log is three rows that look like a controller hiccup. Advanced/resourced actor: never touches the API server from the compromised pod -- they exfiltrate the mounted token file itself (1 KB of outbound traffic, invisible) and operate from infrastructure outside the cluster's telemetry entirely, where the audit log cannot follow. The tier-three prediction is why token-bound audience and short TTL matter more than detection: the artifact has to be worthless where the audit log ends.
 
 ## Detection engineering: token mint from the wrong workload
 
@@ -115,11 +113,29 @@ detection:
     condition: selection and not filter_controller
 ```
 
-Rendered against audit events at RequestEntity level. False-positive budget: legitimate controllers mint tokens -- cert-manager, vault agents, CI -- and they run as `system:` service accounts or named controllers; I budget one allowlist entry per real automation identity and zero tolerance for human-user mints, because a human minting a token is either debugging or escalating. The budget stays small because the verb is rare in healthy clusters; a rising mint count is itself the drift signal the GitOps posture is supposed to catch.
-
+Rendered against audit events at RequestEntity level. False-positive budget: legitimate controllers mint tokens -- cert-manager, vault agents, CI -- and they run as `system:` service accounts or named controllers; I budget one allowlist entry per real automation identity and zero tolerance for human-user mints, because a human minting a token is either debugging or escalating. 
 ## What I would hunt next
 
-Three surfaces the inheritance model implies and that cluster reviews rarely reach. First, chart update diffs: the RBAC objects a chart ships in version 2.4 versus 2.5 are a privilege-change event nobody reviews -- I would wire chart upgrades into the same admission review as manifest drift. Second, projected-token audiences: most workloads mint audience-wide tokens because audience configuration is undocumented effort, and an audience-bound token inventory would show exactly which compromises are self-expiring and which are portable. Third, the exec adjacency graph: for each namespace, compute which pods can exec into which -- the resulting graph is the real lateral-movement surface of the cluster, and I have never seen it drawn anywhere outside my own notes.
+Three surfaces the inheritance model implies and that cluster reviews rarely reach. First, chart update diffs: the RBAC objects a chart ships in version 2.4 versus 2.5 are a privilege-change event nobody reviews -- I would wire chart upgrades into the same admission review as manifest drift. Third, the exec adjacency graph: for each namespace, compute which pods can exec into which -- the resulting graph is the real lateral-movement surface of the cluster, and I have never seen it drawn anywhere outside my own notes.
+
+## Proof of concept
+
+`v5-poc/kubernetes-rbac-playbook-poc.py` computes the escalation set offline: it reads a `kubectl get roles,rolebindings -A -o json` export (its own fixture, or yours) and reports each binding that grants a conversion primitive -- create pods, get secrets, update deployments -- plus where that primitive leads, and any wildcard grants. On the fixture it exits 1 with:
+
+```python
+                if "pods" in res and ("create" in verbs or "*" in verbs):
+                    paths += 1
+                    print("[PATH] %s (ns:%s) --can--> create pods"
+                          % (who, ns))
+                    print("       -> schedule a privileged pod or mount a "
+                          "stronger workload's token")
+```
+
+Expected: `subjects: 3 | rolebindings: 4 | roles: 4`, three `[PATH]` lines (create pods, get secrets, update deployments, each with its consequence), one `[WILDCARD]` row for the legacy-admin holdover, `verdict: 3 escalation path(s), 1 wildcard grant(s)`. The same output against your lab cluster is the fix list -- remove the verb and the path disappears.
+
+## The lab
+
+`v5-lab/kubernetes-rbac-playbook-lab.yml` runs single-node k3s with a terrain.yaml that recreates the fixture's paths, so `kubectl auth can-i` ground truth and the offline graph can be checked against each other in minutes.
 
 ---
 
